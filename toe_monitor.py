@@ -66,7 +66,6 @@ def save_state(state: dict):
 
 
 async def fill_select_by_index(page, index: int, value: str, field_name: str):
-    """Заповнює i-те поле React-Select (0 - місто, 1 - вулиця, 2 - будинок)."""
     inputs = page.locator("input[id^='react-select-']")
     inp = inputs.nth(index)
 
@@ -99,13 +98,29 @@ async def scrape_schedules():
     if not (CITY and STREET and HOUSE):
         return None, "Не заповнені секрети MY_CITY, MY_STREET або MY_HOUSE у налаштуваннях GitHub!"
 
+    api_responses = []
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
             locale="uk-UA",
-            viewport={"width": 1366, "height": 900}
+            viewport={"width": 1366, "height": 1400}
         )
         page = await context.new_page()
+
+        # Перехоплюємо всі JSON-відповіді від сервера TOE
+        async def handle_response(response):
+            try:
+                ct = response.headers.get("content-type", "")
+                if "application/json" in ct and response.status == 200:
+                    url_low = response.url.lower()
+                    if any(k in url_low for k in ["schedule", "graph", "outage", "queue", "power", "search", "address"]):
+                        data = await response.json()
+                        api_responses.append({"url": response.url, "data": data})
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
 
         print(f"Відкриваю {URL}...")
         await page.goto(URL, wait_until="networkidle", timeout=60000)
@@ -121,55 +136,47 @@ async def scrape_schedules():
             print("Натиснуто кнопку 'Знайти', чекаю графік...")
             await page.wait_for_timeout(4500)
         except Exception as e:
-            body_preview = (await page.inner_text("body"))[:400]
             await browser.close()
-            return None, f"Помилка при виборі адреси ({CITY}, {STREET}, {HOUSE}): {e}\nТекст: {body_preview}"
+            return None, f"Помилка при виборі адреси: {e}"
 
-        # Універсальний парсер карток графіка (без обмежень на кількість SVG-іконок)
+        # Спершу шукаємо у DOM картку графіка (прокрутивши сторінку вниз)
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(1000)
+
         extracted = await page.evaluate("""() => {
             const results = {};
-            const allElements = Array.from(document.querySelectorAll('div, section, article'));
+            const allElements = Array.from(document.querySelectorAll('*'));
 
-            // Шукаємо найменші контейнери, які одночасно містять дату DD.MM.YYYY, слово "Черга" та години 00:00 і 23:00
-            const cardContainers = allElements.filter(el => {
-                const txt = (el.innerText || '').replace(/\\s+/g, ' ');
-                return /\\d{2}\\.\\d{2}\\.\\d{4}/.test(txt) &&
-                       /Черга\\s*\\d+\\.\\d+/.test(txt) &&
-                       txt.includes('00:00') &&
-                       txt.includes('23:00');
+            // Шукаємо елементи, де є згадка "Черга" та цифри типу 5.2
+            const headers = allElements.filter(el => {
+                if (el.children.length > 5) return false;
+                const txt = (el.innerText || '').trim();
+                return /^\\d{2}\\.\\d{2}\\.\\d{4}\\s+Черга\\s+\\d+\\.\\d+$/.test(txt);
             });
 
-            // Групуємо за датою, беручи найкомпактніший (найглибший) контейнер для кожної дати
-            const uniqueCards = {};
-            for (const card of cardContainers) {
-                const txt = (card.innerText || '').replace(/\\s+/g, ' ');
-                // Пропускаємо загальний батьківський контейнер, якщо в ньому більше 1 дати
-                const dates = txt.match(/\\d{2}\\.\\d{2}\\.\\d{4}/g) || [];
-                const uniqueDatesInText = new Set(dates.filter(d => !txt.includes('станом на: ' + d)));
-                if (uniqueDatesInText.size > 1) continue;
+            for (const h of headers) {
+                const match = h.innerText.trim().match(/^(\\d{2}\\.\\d{2}\\.\\d{4})\\s+Черга\\s+(\\d+\\.\\d+)$/);
+                if (!match) continue;
+                const dateKey = match[1];
+                const groupName = match[2];
 
-                const dateMatch = txt.match(/(\\d{2}\\.\\d{2}\\.\\d{4})\\s*Черга\\s*(\\d+\\.\\d+)/);
-                if (!dateMatch) continue;
-
-                const dateKey = dateMatch[1];
-                const groupName = dateMatch[2];
-                if (!uniqueCards[dateKey] || txt.length < uniqueCards[dateKey].len) {
-                    uniqueCards[dateKey] = { el: card, group: groupName, len: txt.length };
+                // Піднімаємося по батьках, поки не знайдемо контейнер картки з 24 годинами
+                let card = h.parentElement;
+                for (let step = 0; step < 6 && card; step++) {
+                    if ((card.innerText || '').includes('00:00') && (card.innerText || '').includes('23:00')) {
+                        break;
+                    }
+                    card = card.parentElement;
                 }
-            }
+                if (!card) continue;
 
-            for (const [dateKey, info] of Object.entries(uniqueCards)) {
-                const card = info.el;
                 const timeSlots = [];
-
-                // Шукаємо кожну годинну комірку (містить початок і кінець години, напр. 12:00 і 13:00)
                 const divs = Array.from(card.querySelectorAll('div'));
                 for (const b of divs) {
                     const t = (b.innerText || '').trim();
                     const m = t.match(/^(\\d{2}:\\d{2})\\s+(\\d{2}:\\d{2})$/);
                     if (!m) continue;
 
-                    // Перевіряємо саму комірку та всі вкладені в неї елементи на колір/градієнт
                     const nodes = [b, ...Array.from(b.querySelectorAll('*'))];
                     let status = 'on';
 
@@ -187,45 +194,36 @@ async def scrape_schedules():
                             const alpha = rgb[4] !== undefined ? parseFloat(rgb[4]) : 1;
                             if (alpha === 0) continue;
                             const r = parseInt(rgb[1]), g = parseInt(rgb[2]), bl = parseInt(rgb[3]);
-                            // Темно-синій блок (вимкнення)
                             if ((r + g + bl) < 280) {
                                 status = 'off';
                                 break;
                             }
-                            // Сірий блок (перемикання)
                             if (r > 120 && r < 220 && Math.abs(r - g) < 20 && Math.abs(g - bl) < 20) {
                                 status = 'switch';
                                 break;
                             }
                         }
                     }
-
-                    timeSlots.push({
-                        start: m[1],
-                        end: m[2],
-                        status: status
-                    });
+                    timeSlots.push({ start: m[1], end: m[2], status: status });
                 }
 
-                // Дедуплікація 24 годин (беремо найглибший збіг для кожної години)
                 const slotMap = {};
-                for (const s of timeSlots) {
-                    slotMap[s.start] = s;
-                }
-                const cleanSlots = Object.values(slotMap).sort((a, b) => a.start.localeCompare(b.start));
-
+                for (const s of timeSlots) slotMap[s.start] = s;
                 results[dateKey] = {
-                    group: info.group,
-                    slots: cleanSlots
+                    group: groupName,
+                    slots: Object.values(slotMap).sort((a, b) => a.start.localeCompare(b.start))
                 };
             }
             return results;
         }""")
 
         if not extracted:
-            page_text = (await page.inner_text("body")).replace("\n", " ")[:600]
+            # Беремо нижню половину тексту сторінки + інформацію з перехопленого API
+            full_text = await page.inner_text("body")
+            bottom_text = full_text[len(full_text)//2:] if len(full_text) > 400 else full_text
+            api_dump = json.dumps(api_responses[-2:], ensure_ascii=False)[:800] if api_responses else "немає API JSON"
             await browser.close()
-            return {}, f"Кнопку 'Знайти' натиснуто, але картку не знайдено. Текст: {page_text}"
+            return {}, f"Картку не розпізнано.\n<b>Низ сторінки:</b>\n{bottom_text[:700]}\n\n<b>API:</b>\n<code>{api_dump}</code>"
 
         await browser.close()
         return extracted, ""
