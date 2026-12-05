@@ -1,18 +1,23 @@
 import os
 import json
-import time
+import asyncio
 from datetime import datetime, timedelta
 import pytz
 import requests
+from playwright.async_api import async_playwright
 
 # ================= НАЛАШТУВАННЯ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 MY_GROUP = os.getenv("MY_GROUP", "5.2").strip()
 
+CITY = os.getenv("MY_CITY", "").strip()
+STREET = os.getenv("MY_STREET", "").strip()
+HOUSE = os.getenv("MY_HOUSE", "").strip()
+
 STATE_FILE = "state.json"
 TZ = pytz.timezone("Europe/Kyiv")
-API_BASE = "https://api-poweron.toe.com.ua/api/a_gpv_g"
+URL = "https://poweron.toe.com.ua/"
 # ================================================
 
 
@@ -58,43 +63,79 @@ def save_state(state: dict):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def fetch_toe_api(now: datetime) -> dict:
-    """Отримує графіки з офіційного API Тернопільобленерго для групи MY_GROUP."""
-    # Запитуємо діапазон від вчорашнього вечора до післязавтра, щоб захопити і сьогодні, і завтра
-    after_dt = (now - timedelta(days=1)).strftime("%Y-%m-%dT12:00:00+00:00")
-    before_dt = (now + timedelta(days=2)).strftime("%Y-%m-%dT00:00:00+00:00")
+async def fill_select_by_index(page, index: int, value: str, field_name: str):
+    inputs = page.locator("input[id^='react-select-']")
+    inp = inputs.nth(index)
 
-    params = {
-        "before": before_dt,
-        "after": after_dt,
-        "group[]": MY_GROUP,
-        "time": int(time.time() * 1000)
-    }
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "application/ld+json, application/json",
-        "Origin": "https://poweron.toe.com.ua",
-        "Referer": "https://poweron.toe.com.ua/"
-    }
+    await page.wait_for_function(
+        f"""() => {{
+            const els = document.querySelectorAll("input[id^='react-select-']");
+            return els[{index}] && !els[{index}].disabled;
+        }}""",
+        timeout=15000
+    )
 
-    r = requests.get(API_BASE, params=params, headers=headers, timeout=20)
-    r.raise_for_status()
-    data = r.json()
+    control = inp.locator("xpath=ancestor::div[contains(@class, 'control')][1]")
+    if await control.count() > 0:
+        await control.click()
+    else:
+        await inp.focus()
 
+    await inp.fill(value)
+    await page.wait_for_timeout(1500)
+
+    option = page.locator("div[id*='-option-']").first
+    await option.wait_for(state="visible", timeout=10000)
+    option_text = await option.inner_text()
+    await option.click()
+    await page.wait_for_timeout(1000)
+    print(f"Заповнено {field_name}: вибрано '{option_text.strip()}'")
+
+
+async def fetch_schedules_via_browser() -> dict:
+    """Відкриває сайт у браузері, вводить адресу та перехоплює JSON від API a_gpv_g."""
     schedules_by_date = {}
-    for member in data.get("hydra:member", []):
-        # dateGraph має формат "2026-12-05T00:00:00Z" -> беремо "2026-12-05"
-        raw_date = member.get("dateGraph", "")[:10]
-        if not raw_date:
-            continue
-        date_formatted = datetime.strptime(raw_date, "%Y-%m-%d").strftime("%d.%m.%Y")
-        group_data = member.get("dataJson", {}).get(MY_GROUP, {})
-        times = group_data.get("times", {})
-        if times:
-            schedules_by_date[date_formatted] = {
-                "times": times,
-                "updated_at": member.get("dateCreate", "")
-            }
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(locale="uk-UA")
+        page = await context.new_page()
+
+        async def handle_response(resp):
+            try:
+                if "a_gpv_g" in resp.url and resp.status == 200:
+                    data = await resp.json()
+                    for member in data.get("hydra:member", []):
+                        raw_date = member.get("dateGraph", "")[:10]
+                        if not raw_date:
+                            continue
+                        date_formatted = datetime.strptime(raw_date, "%Y-%m-%d").strftime("%d.%m.%Y")
+                        data_json = member.get("dataJson", {})
+                        # Беремо дані саме для нашої групи (або першої знайденої групи в об'єкті)
+                        group_key = MY_GROUP if MY_GROUP in data_json else (next(iter(data_json.keys()), None))
+                        if group_key and "times" in data_json[group_key]:
+                            schedules_by_date[date_formatted] = {
+                                "group": group_key,
+                                "times": data_json[group_key]["times"]
+                            }
+            except Exception as e:
+                print(f"Помилка обробки API відповіді: {e}")
+
+        page.on("response", handle_response)
+
+        print(f"Відкриваю {URL}...")
+        await page.goto(URL, wait_until="networkidle", timeout=60000)
+        await page.wait_for_timeout(2000)
+
+        await fill_select_by_index(page, 0, CITY, "Населений пункт")
+        await fill_select_by_index(page, 1, STREET, "Вулиця")
+        await fill_select_by_index(page, 2, HOUSE, "Будинок")
+
+        await page.locator("button:has-text('Знайти')").first.click()
+        print("Натиснуто 'Знайти', чекаю відповідь API...")
+        await page.wait_for_timeout(4500)
+
+        await browser.close()
 
     return schedules_by_date
 
@@ -118,7 +159,6 @@ def format_times_dict(times: dict) -> tuple[str, list]:
             return "23:59"
         return f"{total // 60:02d}:{total % 60:02d}"
 
-    # Групуємо сусідні інтервали, де код != "0" (тобто "1" або "10")
     blocks = []
     cur_start = None
     cur_end = None
@@ -182,59 +222,58 @@ def check_upcoming_outage(intervals: list, group: str, state: dict, now: datetim
             state["reminded_slots"].append(slot_id)
 
 
-def main():
+async def main():
     state = load_state()
     now = datetime.now(TZ)
     today_str = now.strftime("%d.%m.%Y")
     tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%Y")
 
-    try:
-        schedules = fetch_toe_api(now)
-    except Exception as e:
-        print(f"Помилка запиту до API TOE: {e}")
-        return
-
+    schedules = await fetch_schedules_via_browser()
     print("Знайдені дати в API:", list(schedules.keys()))
 
     # 1. Графік на СЬОГОДНІ
     if today_str in schedules:
+        group = schedules[today_str]["group"]
         formatted_today, today_intervals = format_times_dict(schedules[today_str]["times"])
 
-        if state["today_date"] != today_str:
+        if state["today_date"] != today_str or state["today_schedule"] != formatted_today:
+            old_sched = state["today_schedule"]
+            is_update = (state["today_date"] == today_str and old_sched and "Не вдалося" not in old_sched)
             state["today_date"] = today_str
             state["today_schedule"] = formatted_today
-            state["reminded_slots"] = []
-            send_telegram(
-                f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {MY_GROUP}:</b>\n\n"
-                f"{formatted_today}"
-            )
-        elif state["today_schedule"] != formatted_today:
-            old_sched = state["today_schedule"]
-            state["today_schedule"] = formatted_today
-            send_telegram(
-                f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {MY_GROUP}!</b>\n\n"
-                f"<b>Новий графік:</b>\n{formatted_today}\n\n"
-                f"<i>Попередній варіант:</i>\n{old_sched}"
-            )
 
-        check_upcoming_outage(today_intervals, MY_GROUP, state, now)
+            if not is_update:
+                state["reminded_slots"] = []
+                send_telegram(
+                    f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {group}:</b>\n\n"
+                    f"{formatted_today}"
+                )
+            else:
+                send_telegram(
+                    f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {group}!</b>\n\n"
+                    f"<b>Новий графік:</b>\n{formatted_today}\n\n"
+                    f"<i>Попередній варіант:</i>\n{old_sched}"
+                )
+
+        check_upcoming_outage(today_intervals, group, state, now)
 
     # 2. Графік на ЗАВТРА
     if tomorrow_str in schedules:
+        group = schedules[tomorrow_str]["group"]
         formatted_tomorrow, _ = format_times_dict(schedules[tomorrow_str]["times"])
 
         if state["tomorrow_date"] != tomorrow_str or not state["tomorrow_schedule"]:
             state["tomorrow_date"] = tomorrow_str
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"📅 <b>З'явився графік на ЗАВТРА ({tomorrow_str}) | Черга {MY_GROUP}:</b>\n\n"
+                f"📅 <b>З'явився графік на ЗАВТРА ({tomorrow_str}) | Черга {group}:</b>\n\n"
                 f"{formatted_tomorrow}"
             )
         elif state["tomorrow_schedule"] != formatted_tomorrow:
             old_tom = state["tomorrow_schedule"]
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"🔄 <b>Оновлено графік на ЗАВТРА ({tomorrow_str}) для Черги {MY_GROUP}!</b>\n\n"
+                f"🔄 <b>Оновлено графік на ЗАВТРА ({tomorrow_str}) для Черги {group}!</b>\n\n"
                 f"<b>Новий:</b>\n{formatted_tomorrow}\n\n"
                 f"<i>Було:</i>\n{old_tom}"
             )
@@ -243,4 +282,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
