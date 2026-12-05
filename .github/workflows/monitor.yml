@@ -1,0 +1,45 @@
+name: TOE Light Monitor
+
+on:
+  schedule:
+    # Запуск кожні 15 хвилин
+    - cron: '*/15 * * * *'
+  workflow_dispatch: # Дозволяє запустити вручну кнопкою для тесту
+
+permissions:
+  contents: write
+
+jobs:
+  check-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install requests pytz playwright
+          playwright install chromium
+
+      - name: Run monitor script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          MY_GROUP: ${{ secrets.MY_GROUP }}
+          MY_CITY: ${{ secrets.MY_CITY }}
+          MY_STREET: ${{ secrets.MY_STREET }}
+          MY_HOUSE: ${{ secrets.MY_HOUSE }}
+        run: python toe_monitor.py
+
+      - name: Save state
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add state.json || true
+          git commit -m "Update schedule state" || exit 0
+          git push
