@@ -1,35 +1,31 @@
 import os
+import re
 import json
-import hashlib
 import asyncio
 from datetime import datetime, timedelta
 import pytz
 import requests
 from playwright.async_api import async_playwright
 
-# ================= НАЛАШТУВАННЯ КОРИСТУВАЧА =================
-# Отримуються зі змінних середовища (безпечно для GitHub) або вписуються сюди
-BOT_TOKEN = os.getenv("BOT_TOKEN", "ТВІЙ_ТОКЕН_БОТА")
-CHAT_ID = os.getenv("CHAT_ID", "ТВІЙ_CHAT_ID")
-
-# Твоя група (обов'язково)
+# ================= НАЛАШТУВАННЯ =================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+CHAT_ID = os.getenv("CHAT_ID", "")
 MY_GROUP = os.getenv("MY_GROUP", "5.2")
 
-# Детальна адреса (необов'язково, якщо заповниш - перевірятиме також ремонти за адресою)
-# Приклад: "м. Тернопіль", "вул. Руська", "15" або "с. Великі Гаї", "вул. Галицька", "10"
-CITY = os.getenv("MY_CITY", "")
-STREET = os.getenv("MY_STREET", "")
-HOUSE = os.getenv("MY_HOUSE", "")
+# Дані з GitHub Secrets (обов'язково заповни їх у Settings -> Secrets!)
+CITY = os.getenv("MY_CITY", "").strip()
+STREET = os.getenv("MY_STREET", "").strip()
+HOUSE = os.getenv("MY_HOUSE", "").strip()
 
 STATE_FILE = "state.json"
 TZ = pytz.timezone("Europe/Kyiv")
 URL = "https://poweron.toe.com.ua/"
-# ============================================================
+# ================================================
 
 
 def send_telegram(text: str):
-    if not BOT_TOKEN or "ТВІЙ" in BOT_TOKEN:
-        print("Не вказано BOT_TOKEN! Повідомлення:", text)
+    if not BOT_TOKEN or not CHAT_ID:
+        print("Не вказано BOT_TOKEN або CHAT_ID!")
         return
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -39,21 +35,25 @@ def send_telegram(text: str):
         "disable_web_page_preview": True
     }
     try:
-        requests.post(api_url, json=payload, timeout=15)
+        r = requests.post(api_url, json=payload, timeout=15)
+        if not r.ok:
+            print("Telegram API error:", r.text)
     except Exception as e:
         print(f"Помилка відправки в Telegram: {e}")
 
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
     return {
         "today_date": "",
         "today_schedule": "",
         "tomorrow_date": "",
         "tomorrow_schedule": "",
-        "address_status": "",
         "reminded_slots": []
     }
 
@@ -63,114 +63,257 @@ def save_state(state: dict):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-async def fetch_toe_data():
-    """Відкриває poweron.toe.com.ua, збирає графіки для групи та перевіряє адресу."""
+async def fill_autocomplete(page, input_locator, value: str, field_name: str):
+    """Вводить текст у React/MUI autocomplete поле сайту TOE та обирає перший варіант."""
+    await input_locator.click()
+    await input_locator.fill("")
+    await input_locator.type(value, delay=80)
+    await page.wait_for_timeout(1500)
+
+    # Пробуємо клікнути на перший елемент випадаючого списку, якщо він з'явився
+    option = page.locator("[role='option'], [role='listbox'] li, .select__option").first
+    if await option.count() > 0 and await option.is_visible():
+        await option.click()
+    else:
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+    await page.wait_for_timeout(1000)
+    print(f"Заповнено {field_name}: {value}")
+
+
+async def scrape_schedules():
+    if not (CITY and STREET and HOUSE):
+        print("ПОМИЛКА: Не заповнені MY_CITY, MY_STREET або MY_HOUSE у Secrets!")
+        return {}
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(locale="uk-UA")
+        context = await browser.new_context(
+            locale="uk-UA",
+            viewport={"width": 1366, "height": 900}
+        )
         page = await context.new_page()
 
         print(f"Відкриваю {URL}...")
         await page.goto(URL, wait_until="networkidle", timeout=60000)
-        await page.wait_for_timeout(3000)  # Чекаємо рендеру таблиць
+        await page.wait_for_timeout(2000)
 
-        # 1. Якщо вказана детальна адреса — пробуємо ввести її у форму пошуку на сайті
-        address_info = ""
-        if CITY and STREET:
-            try:
-                inputs = await page.query_selector_all("input[type='text']")
-                if len(inputs) >= 3:
-                    await inputs[0].fill(CITY)
-                    await page.wait_for_timeout(1000)
-                    await page.keyboard.press("ArrowDown")
-                    await page.keyboard.press("Enter")
+        # Знаходимо всі активні/видимі текстові інпути форми пошуку
+        inputs = page.locator("input[type='text'], input:not([type])")
+        count = await inputs.count()
+        print(f"Знайдено полів вводу: {count}")
 
-                    await inputs[1].fill(STREET)
-                    await page.wait_for_timeout(1000)
-                    await page.keyboard.press("ArrowDown")
-                    await page.keyboard.press("Enter")
+        if count >= 3:
+            await fill_autocomplete(page, inputs.nth(0), CITY, "Населений пункт")
+            await fill_autocomplete(page, inputs.nth(1), STREET, "Вулиця")
+            await fill_autocomplete(page, inputs.nth(2), HOUSE, "Будинок")
 
-                    if HOUSE:
-                        await inputs[2].fill(HOUSE)
-                        await page.wait_for_timeout(1000)
-                        await page.keyboard.press("ArrowDown")
-                        await page.keyboard.press("Enter")
+            # Натискаємо кнопку "Знайти"
+            search_btn = page.locator("button:has-text('Знайти')").first
+            if await search_btn.count() > 0:
+                await search_btn.click()
+                print("Натиснуто кнопку 'Знайти', чекаю графік...")
+                await page.wait_for_timeout(3500)
+        else:
+            print("Не вдалося знайти 3 поля адреси на сторінці.")
+            await browser.close()
+            return {}
 
-                    # Шукаємо кнопку "Пошук" / "Перевірити"
-                    btn = await page.query_selector("button:has-text('Пошук'), button:has-text('Знайти'), button[type='submit']")
-                    if btn:
-                        await btn.click()
-                        await page.wait_for_timeout(2500)
-                        body_text = await page.inner_text("body")
-                        for line in body_text.splitlines():
-                            if any(w in line.lower() for w in ["черг", "відключен", "ремонт", "аварійн", MY_GROUP]):
-                                address_info += line.strip() + "\n"
-            except Exception as e:
-                print(f"Помилка при пошуку адреси: {e}")
+        # Виконуємо JS у браузері, щоб розпарсити картки з датами (05.12.2026 Черга 5.2)
+        # та 24 часові комірки (00:00-01:00 ... 23:00-23:59) по кольорах/градієнтах/іконках
+        extracted = await page.evaluate("""() => {
+            const results = {};
+            const allElements = Array.from(document.querySelectorAll('div, section, article'));
 
-        # 2. Збір тексту сторінки та витяг графіків для MY_GROUP
-        full_text = await page.inner_text("body")
+            // Шукаємо контейнери, які містять заголовок виду "DD.MM.YYYY Черга X.X"
+            const cardContainers = allElements.filter(el => {
+                const txt = el.innerText || '';
+                return /\\d{2}\\.\\d{2}\\.\\d{4}\\s+Черга\\s+\\d+\\.\\d+/.test(txt) &&
+                       txt.includes('00:00') &&
+                       txt.includes('23:00') &&
+                       el.querySelectorAll('*').length < 250;
+            });
+
+            // Беремо найменші (найбільш специфічні) контейнери для кожної дати
+            const uniqueCards = {};
+            for (const card of cardContainers) {
+                const match = card.innerText.match(/(\\d{2}\\.\\d{2}\\.\\d{4})\\s+Черга\\s+(\\d+\\.\\d+)/);
+                if (!match) continue;
+                const dateKey = match[1];
+                const groupName = match[2];
+                if (!uniqueCards[dateKey] || card.innerText.length < uniqueCards[dateKey].el.innerText.length) {
+                    uniqueCards[dateKey] = { el: card, group: groupName };
+                }
+            }
+
+            for (const [dateKey, info] of Object.entries(uniqueCards)) {
+                const card = info.el;
+                const timeSlots = [];
+
+                // Шукаємо всі блоки, що містять інтервал часу, напр. "12:00\\n13:00"
+                const blocks = Array.from(card.querySelectorAll('div'));
+                for (const b of blocks) {
+                    const t = (b.innerText || '').trim();
+                    const m = t.match(/^(\\d{2}:\\d{2})\\s*(\\d{2}:\\d{2})$/);
+                    if (m && b.children.length <= 3) {
+                        // Шукаємо візуальну плашку всередині цього блоку (останній або кольоровий дочірній елемент)
+                        const children = Array.from(b.querySelectorAll('div, span'));
+                        let status = 'on'; // подача електроенергії (білий)
+
+                        for (const ch of children) {
+                            const style = window.getComputedStyle(ch);
+                            const bg = style.backgroundColor || '';
+                            const bgImg = style.backgroundImage || '';
+                            const cls = (ch.className || '').toString().toLowerCase();
+
+                            // Якщо є лінійний градієнт (сіро-синій або біло-сірий) -> час на перемикання (30 хв)
+                            if (bgImg.includes('gradient')) {
+                                // Визначаємо, яка половина темна (вимкнення)
+                                // На скріншоті: 12:00-13:00 (сірий зліва, темний справа -> вимкнення з 12:30)
+                                // 15:00-16:00 (темний зліва, сірий справа -> вимкнення до 15:30)
+                                status = 'switch:' + bgImg;
+                                break;
+                            }
+                            // Темно-синій фон (rgb(27, 29, 77) або схожий темний колір) -> повне вимкнення
+                            const rgb = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                            if (rgb) {
+                                const r = parseInt(rgb[1]), g = parseInt(rgb[2]), bl = parseInt(rgb[3]);
+                                // Темний колір (сума каналів мала, не білий і не прозорий)
+                                if ((r + g + bl) > 0 && (r + g + bl) < 250) {
+                                    status = 'off';
+                                    break;
+                                }
+                                // Сірий колір перемикання
+                                if (r > 130 && r < 210 && Math.abs(r - g) < 15) {
+                                    status = 'switch';
+                                    break;
+                                }
+                            }
+                        }
+
+                        timeSlots.push({
+                            start: m[1],
+                            end: m[2],
+                            status: status
+                        });
+                    }
+                }
+
+                // Прибираємо дублікати слотів по start часу
+                const seen = new Set();
+                const cleanSlots = [];
+                for (const s of timeSlots) {
+                    if (!seen.has(s.start)) {
+                        seen.add(s.start);
+                        cleanSlots.push(s);
+                    }
+                }
+
+                results[dateKey] = {
+                    group: info.group,
+                    slots: cleanSlots
+                };
+            }
+            return results;
+        }""")
+
         await browser.close()
+        return extracted
 
-        return full_text, address_info.strip()
 
-
-def parse_group_schedule(raw_text: str, group: str) -> dict:
+def format_slots_to_intervals(slots: list) -> tuple[str, list]:
     """
-    Витягує інформацію по конкретній групі (наприклад, 5.2) на сьогодні та завтра.
+    Перетворює 24 годинні клітинки на зрозумілі інтервали відключень:
+    - 'off' -> повна година без світла
+    - 'switch' -> 30 хв на перемикання (можлива відсутність)
+    Повертає: (текст для Telegram, список інтервалів [(start, end), ...])
     """
-    now = datetime.now(TZ)
-    today_str = now.strftime("%d.%m.%Y")
-    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%Y")
+    if not slots:
+        return "Не вдалося розпізнати слоти (перевір скріншот/верстку).", []
 
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-    
-    today_slots = []
-    tomorrow_slots = []
-    current_day = "today"
-
-    for i, line in enumerate(lines):
-        if tomorrow_str in line or "завтра" in line.lower():
-            current_day = "tomorrow"
-        elif today_str in line or "сьогодні" in line.lower():
-            current_day = "today"
-
-        # Шукаємо рядки, де згадується наша група (напр. 5.2 або 5.2 черга)
-        if group in line:
-            # Беремо сам рядок і сусідні, де зазвичай вказані години (напр. 08:00-11:00)
-            context_chunk = " | ".join(lines[max(0, i):min(len(lines), i + 4)])
-            if current_day == "tomorrow":
-                tomorrow_slots.append(context_chunk)
+    # Будуємо 48 півгодинних інтервалів за добу
+    half_hours = []
+    for s in slots:
+        h = int(s["start"].split(":")[0])
+        st = s["status"]
+        if st == "off":
+            half_hours.append((h * 60, h * 60 + 30, "off"))
+            half_hours.append((h * 60 + 30, (h + 1) * 60, "off"))
+        elif st.startswith("switch"):
+            # Перевіряємо, чи це початок відключення (сірий -> темний) чи кінець (темний -> сірий)
+            # Якщо попередня година була 'on', то перші 30 хв — перемикання, другі 30 хв — вже без світла
+            prev_off = len(half_hours) > 0 and half_hours[-1][2] in ("off", "switch")
+            if not prev_off:
+                half_hours.append((h * 60, h * 60 + 30, "switch"))
+                half_hours.append((h * 60 + 30, (h + 1) * 60, "off"))
             else:
-                today_slots.append(context_chunk)
+                half_hours.append((h * 60, h * 60 + 30, "off"))
+                half_hours.append((h * 60 + 30, (h + 1) * 60, "switch"))
+        else:
+            half_hours.append((h * 60, h * 60 + 30, "on"))
+            half_hours.append((h * 60 + 30, (h + 1) * 60, "on"))
 
-    return {
-        "today_date": today_str,
-        "today_text": "\n".join(dict.fromkeys(today_slots)),
-        "tomorrow_date": tomorrow_str,
-        "tomorrow_text": "\n".join(dict.fromkeys(tomorrow_slots))
-    }
+    def fmt_min(m: int) -> str:
+        if m >= 1440:
+            return "23:59"
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    # Групуємо сусідні інтервали без світла (off + switch)
+    outage_blocks = []
+    current_start = None
+    current_end = None
+    strict_off_start = None
+    strict_off_end = None
+
+    for start_m, end_m, state in half_hours:
+        if state in ("off", "switch"):
+            if current_start is None:
+                current_start = start_m
+            current_end = end_m
+            if state == "off":
+                if strict_off_start is None:
+                    strict_off_start = start_m
+                strict_off_end = end_m
+        else:
+            if current_start is not None:
+                outage_blocks.append((current_start, current_end, strict_off_start, strict_off_end))
+                current_start = current_end = strict_off_start = strict_off_end = None
+
+    if current_start is not None:
+        outage_blocks.append((current_start, current_end, strict_off_start, strict_off_end))
+
+    if not outage_blocks:
+        return "🟢 <b>Відключень не заплановано!</b> Світло має бути весь день.", []
+
+    lines = []
+    alert_intervals = []
+    for c_start, c_end, s_start, s_end in outage_blocks:
+        full_range = f"{fmt_min(c_start)} – {fmt_min(c_end)}"
+        alert_intervals.append((fmt_min(c_start), fmt_min(c_end)))
+        if s_start is not None and (s_start != c_start or s_end != c_end):
+            lines.append(
+                f"🔴 <b>{fmt_min(s_start)} – {fmt_min(s_end)}</b> — гарантоване вимкнення\n"
+                f"   <i>(з урахуванням перемикань: {full_range})</i>"
+            )
+        else:
+            lines.append(f"🔴 <b>{full_range}</b> — вимкнення електроенергії")
+
+    return "\n".join(lines), alert_intervals
 
 
-def check_upcoming_outage(today_text: str, state: dict, now: datetime):
-    """Перевіряє, чи не починається відключення через 10-20 хвилин."""
-    import re
-    # Шукаємо всі інтервали виду 14:00-17:00 або 14:00 - 17:00
-    intervals = re.findall(r"(\d{2}:\d{2})\s*[-–—]\s*(\d{2}:\d{2})", today_text)
+def check_upcoming_outage(intervals: list, group: str, state: dict, now: datetime):
     today_key = now.strftime("%Y-%m-%d")
-
     for start_str, end_str in intervals:
         hour, minute = map(int, start_str.split(":"))
         outage_start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         diff_minutes = (outage_start - now).total_seconds() / 60
 
         slot_id = f"{today_key}_{start_str}"
-        # Якщо до відключення залишилось від 5 до 20 хвилин і ми ще не попереджали
-        if 5 <= diff_minutes <= 20 and slot_id not in state["reminded_slots"]:
+        if 3 <= diff_minutes <= 20 and slot_id not in state["reminded_slots"]:
             send_telegram(
-                f"⏳ <b>Нагадування (Група {MY_GROUP})!</b>\n"
-                f"Через ~{int(diff_minutes)} хв (о <b>{start_str}</b>) очікується планове відключення світла до <b>{end_str}</b>.\n"
-                f"🔌 Перевір заряд павербанків та телефону!"
+                f"⏳ <b>Нагадування (Черга {group})!</b>\n"
+                f"Через ~{int(diff_minutes)} хв (о <b>{start_str}</b>) починається період перемикання/вимкнення світла (до <b>{end_str}</b>).\n"
+                f"🔌 Встигни поставити на зарядку павербанки!"
             )
             state["reminded_slots"].append(slot_id)
 
@@ -178,62 +321,56 @@ def check_upcoming_outage(today_text: str, state: dict, now: datetime):
 async def main():
     state = load_state()
     now = datetime.now(TZ)
+    today_str = now.strftime("%d.%m.%Y")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%Y")
 
-    raw_text, address_info = await fetch_toe_data()
-    parsed = parse_group_schedule(raw_text, MY_GROUP)
+    data = await scrape_schedules()
+    print("Отримані дані з сайту:", json.dumps(data, ensure_ascii=False))
 
-    # 1. Перевірка змін на СЬОГОДНІ (тільки для нашої групи!)
-    today_schedule = parsed["today_text"]
-    if today_schedule:
-        if state["today_date"] != parsed["today_date"]:
-            # Новий день
-            state["today_date"] = parsed["today_date"]
-            state["today_schedule"] = today_schedule
+    # 1. Обробка графіка на СЬОГОДНІ
+    if today_str in data:
+        group = data[today_str].get("group", MY_GROUP)
+        formatted_today, today_intervals = format_slots_to_intervals(data[today_str]["slots"])
+
+        if state["today_date"] != today_str:
+            state["today_date"] = today_str
+            state["today_schedule"] = formatted_today
             state["reminded_slots"] = []
             send_telegram(
-                f"☀️ <b>Графік на сьогодні ({parsed['today_date']}) для групи {MY_GROUP}:</b>\n\n"
-                f"<code>{today_schedule}</code>"
+                f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {group}:</b>\n\n"
+                f"{formatted_today}"
             )
-        elif state["today_schedule"] != today_schedule:
-            # Графік змінився саме для нашої групи!
+        elif state["today_schedule"] != formatted_today:
             old_sched = state["today_schedule"]
-            state["today_schedule"] = today_schedule
+            state["today_schedule"] = formatted_today
             send_telegram(
-                f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({parsed['today_date']}) для групи {MY_GROUP}!</b>\n\n"
-                f"<b>Новий графік:</b>\n<code>{today_schedule}</code>\n\n"
-                f"<i>Попередній варіант:</i>\n<code>{old_sched}</code>"
+                f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {group}!</b>\n\n"
+                f"<b>Новий графік:</b>\n{formatted_today}\n\n"
+                f"<i>Попередній варіант:</i>\n{old_sched}"
             )
 
-    # 2. Поява або зміна графіка на ЗАВТРА (тільки для нашої групи!)
-    tomorrow_schedule = parsed["tomorrow_text"]
-    if tomorrow_schedule:
-        if state["tomorrow_date"] != parsed["tomorrow_date"] or not state["tomorrow_schedule"]:
-            state["tomorrow_date"] = parsed["tomorrow_date"]
-            state["tomorrow_schedule"] = tomorrow_schedule
+        check_upcoming_outage(today_intervals, group, state, now)
+
+    # 2. Обробка графіка на ЗАВТРА
+    if tomorrow_str in data:
+        group = data[tomorrow_str].get("group", MY_GROUP)
+        formatted_tomorrow, _ = format_slots_to_intervals(data[tomorrow_str]["slots"])
+
+        if state["tomorrow_date"] != tomorrow_str or not state["tomorrow_schedule"]:
+            state["tomorrow_date"] = tomorrow_str
+            state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"📅 <b>З'явився графік на ЗАВТРА ({parsed['tomorrow_date']}) для групи {MY_GROUP}:</b>\n\n"
-                f"<code>{tomorrow_schedule}</code>"
+                f"📅 <b>З'явився графік на ЗАВТРА ({tomorrow_str}) | Черга {group}:</b>\n\n"
+                f"{formatted_tomorrow}"
             )
-        elif state["tomorrow_schedule"] != tomorrow_schedule:
+        elif state["tomorrow_schedule"] != formatted_tomorrow:
             old_tom = state["tomorrow_schedule"]
-            state["tomorrow_schedule"] = tomorrow_schedule
+            state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"🔄 <b>Оновлено графік на ЗАВТРА ({parsed['tomorrow_date']}) для групи {MY_GROUP}:</b>\n\n"
-                f"<b>Новий:</b>\n<code>{tomorrow_schedule}</code>\n\n"
-                f"<i>Було:</i>\n<code>{old_tom}</code>"
+                f"🔄 <b>Оновлено графік на ЗАВТРА ({tomorrow_str}) для Черги {group}!</b>\n\n"
+                f"<b>Новий:</b>\n{formatted_tomorrow}\n\n"
+                f"<i>Було:</i>\n{old_tom}"
             )
-
-    # 3. Перевірка адреси (аварійні/планові ремонти)
-    if address_info and address_info != state.get("address_status", ""):
-        state["address_status"] = address_info
-        send_telegram(
-            f"🏠 <b>Оновлення по твоїй адресі ({CITY}, {STREET} {HOUSE}):</b>\n\n"
-            f"{address_info}"
-        )
-
-    # 4. Нагадування за 15 хв до вимкнення
-    if today_schedule:
-        check_upcoming_outage(today_schedule, state, now)
 
     save_state(state)
 
