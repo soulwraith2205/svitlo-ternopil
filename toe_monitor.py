@@ -197,7 +197,7 @@ def format_times_dict(times: dict) -> tuple[str, list]:
         if s_start and (s_start != c_start or s_end != c_end):
             lines.append(
                 f"🔴 <b>{s_start} – {s_end}</b> — вимкнення світла\n"
-                f"   <i>(з урахуванням перемикань: {full_range})</i>"
+                f"\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0<i>(з урахуванням перемикань: {full_range})</i>"
             )
         else:
             lines.append(f"🔴 <b>{full_range}</b> — вимкнення світла")
