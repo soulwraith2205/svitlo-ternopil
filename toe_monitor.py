@@ -98,8 +98,6 @@ async def scrape_schedules():
     if not (CITY and STREET and HOUSE):
         return None, "Не заповнені секрети MY_CITY, MY_STREET або MY_HOUSE у налаштуваннях GitHub!"
 
-    api_responses = []
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -107,20 +105,6 @@ async def scrape_schedules():
             viewport={"width": 1366, "height": 1400}
         )
         page = await context.new_page()
-
-        # Перехоплюємо всі JSON-відповіді від сервера TOE
-        async def handle_response(response):
-            try:
-                ct = response.headers.get("content-type", "")
-                if "application/json" in ct and response.status == 200:
-                    url_low = response.url.lower()
-                    if any(k in url_low for k in ["schedule", "graph", "outage", "queue", "power", "search", "address"]):
-                        data = await response.json()
-                        api_responses.append({"url": response.url, "data": data})
-            except Exception:
-                pass
-
-        page.on("response", handle_response)
 
         print(f"Відкриваю {URL}...")
         await page.goto(URL, wait_until="networkidle", timeout=60000)
@@ -139,7 +123,6 @@ async def scrape_schedules():
             await browser.close()
             return None, f"Помилка при виборі адреси: {e}"
 
-        # Спершу шукаємо у DOM картку графіка (прокрутивши сторінку вниз)
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         await page.wait_for_timeout(1000)
 
@@ -147,7 +130,6 @@ async def scrape_schedules():
             const results = {};
             const allElements = Array.from(document.querySelectorAll('*'));
 
-            // Шукаємо елементи, де є згадка "Черга" та цифри типу 5.2
             const headers = allElements.filter(el => {
                 if (el.children.length > 5) return false;
                 const txt = (el.innerText || '').trim();
@@ -160,7 +142,6 @@ async def scrape_schedules():
                 const dateKey = match[1];
                 const groupName = match[2];
 
-                // Піднімаємося по батьках, поки не знайдемо контейнер картки з 24 годинами
                 let card = h.parentElement;
                 for (let step = 0; step < 6 && card; step++) {
                     if ((card.innerText || '').includes('00:00') && (card.innerText || '').includes('23:00')) {
@@ -170,60 +151,101 @@ async def scrape_schedules():
                 }
                 if (!card) continue;
 
-                const timeSlots = [];
-                const divs = Array.from(card.querySelectorAll('div'));
-                for (const b of divs) {
-                    const t = (b.innerText || '').trim();
-                    const m = t.match(/^(\\d{2}:\\d{2})\\s+(\\d{2}:\\d{2})$/);
+                const slotMap = {};
+                // Шукаємо БУДЬ-ЯКИЙ тег усередині картки (div, td, li, section), який містить пару часів (напр. 12:00 і 13:00)
+                const candidates = Array.from(card.querySelectorAll('*')).filter(el => {
+                    const t = (el.innerText || '').trim();
+                    return /^\\d{2}:\\d{2}[\\s\\S]{1,5}\\d{2}:\\d{2}$/.test(t);
+                });
+
+                for (const cell of candidates) {
+                    const t = (cell.innerText || '').trim();
+                    const m = t.match(/^(\\d{2}:\\d{2})[\\s\\S]{1,5}(\\d{2}:\\d{2})$/);
                     if (!m) continue;
+                    const startTime = m[1];
+                    const endTime = m[2];
 
-                    const nodes = [b, ...Array.from(b.querySelectorAll('*'))];
-                    let status = 'on';
+                    // Перевіряємо всі елементи всередині клітинки + сусідній знизу елемент (якщо час і плашка в сусідніх блоках)
+                    let nodesToCheck = [cell, ...Array.from(cell.querySelectorAll('*'))];
+                    if (cell.nextElementSibling && !(cell.nextElementSibling.innerText || '').match(/\\d{2}:\\d{2}/)) {
+                        nodesToCheck.push(cell.nextElementSibling, ...Array.from(cell.nextElementSibling.querySelectorAll('*')));
+                    }
 
-                    for (const ch of nodes) {
+                    let hasDark = false;
+                    let hasGrey = false;
+                    let hasGradient = false;
+                    let hasYellowIcon = false;
+                    let hasWhiteCrossedIcon = false;
+
+                    for (const ch of nodesToCheck) {
                         const style = window.getComputedStyle(ch);
                         const bg = style.backgroundColor || '';
                         const bgImg = style.backgroundImage || '';
+                        const fill = ch.getAttribute ? (ch.getAttribute('fill') || '') : '';
+                        const stroke = ch.getAttribute ? (ch.getAttribute('stroke') || '') : '';
 
                         if (bgImg && bgImg !== 'none' && bgImg.includes('gradient')) {
-                            status = 'switch:' + bgImg;
-                            break;
+                            hasGradient = true;
                         }
+
                         const rgb = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
                         if (rgb) {
                             const alpha = rgb[4] !== undefined ? parseFloat(rgb[4]) : 1;
-                            if (alpha === 0) continue;
-                            const r = parseInt(rgb[1]), g = parseInt(rgb[2]), bl = parseInt(rgb[3]);
-                            if ((r + g + bl) < 280) {
-                                status = 'off';
-                                break;
-                            }
-                            if (r > 120 && r < 220 && Math.abs(r - g) < 20 && Math.abs(g - bl) < 20) {
-                                status = 'switch';
-                                break;
+                            if (alpha > 0.1) {
+                                const r = parseInt(rgb[1]), g = parseInt(rgb[2]), bl = parseInt(rgb[3]);
+                                // Темно-синій колір вимкнення
+                                if ((r + g + bl) < 280) {
+                                    hasDark = true;
+                                }
+                                // Сірий колір перемикання (приблизно rgb(166,166,166) або rgb(156,163,175))
+                                else if (r > 110 && r < 225 && Math.abs(r - g) < 25 && Math.abs(g - bl) < 25) {
+                                    hasGrey = true;
+                                }
                             }
                         }
+
+                        // Перевірка SVG-іконки блискавки
+                        if (fill.toLowerCase().includes('ff') || fill.toLowerCase().includes('yellow') || fill.toLowerCase().includes('facc') || fill.toLowerCase().includes('eab')) {
+                            hasYellowIcon = true;
+                        }
+                        if (ch.tagName && ch.tagName.toLowerCase() === 'line') {
+                            hasWhiteCrossedIcon = true;
+                        }
                     }
-                    timeSlots.push({ start: m[1], end: m[2], status: status });
+
+                    let status = 'on';
+                    if (hasGradient || (hasDark && hasGrey) || (hasGrey && !hasDark && !hasYellowIcon)) {
+                        status = 'switch';
+                    } else if (hasDark || hasWhiteCrossedIcon) {
+                        status = 'off';
+                    } else if (hasYellowIcon) {
+                        status = 'on';
+                    }
+
+                    // Зберігаємо найточніший результат (якщо клітинка знайшла колір/іконку, вона перезапише порожній 'on')
+                    if (!slotMap[startTime] || status !== 'on') {
+                        slotMap[startTime] = {
+                            start: startTime,
+                            end: endTime,
+                            status: status
+                        };
+                    }
                 }
 
-                const slotMap = {};
-                for (const s of timeSlots) slotMap[s.start] = s;
+                // Якщо все одно не знайшло через парний текст, зберігаємо шматок HTML першої клітинки для відладки
+                let debugHtml = '';
+                if (Object.keys(slotMap).length === 0) {
+                    debugHtml = card.innerHTML.slice(0, 600);
+                }
+
                 results[dateKey] = {
                     group: groupName,
-                    slots: Object.values(slotMap).sort((a, b) => a.start.localeCompare(b.start))
+                    slots: Object.values(slotMap).sort((a, b) => a.start.localeCompare(b.start)),
+                    debugHtml: debugHtml
                 };
             }
             return results;
         }""")
-
-        if not extracted:
-            # Беремо нижню половину тексту сторінки + інформацію з перехопленого API
-            full_text = await page.inner_text("body")
-            bottom_text = full_text[len(full_text)//2:] if len(full_text) > 400 else full_text
-            api_dump = json.dumps(api_responses[-2:], ensure_ascii=False)[:800] if api_responses else "немає API JSON"
-            await browser.close()
-            return {}, f"Картку не розпізнано.\n<b>Низ сторінки:</b>\n{bottom_text[:700]}\n\n<b>API:</b>\n<code>{api_dump}</code>"
 
         await browser.close()
         return extracted, ""
@@ -340,22 +362,23 @@ async def main():
         group = data[today_str].get("group", MY_GROUP)
         formatted_today, today_intervals = format_slots_to_intervals(data[today_str]["slots"])
 
-        if state["today_date"] != today_str:
+        if state["today_date"] != today_str or state["today_schedule"] != formatted_today:
+            old_sched = state["today_schedule"]
+            is_update = (state["today_date"] == today_str and old_sched and "Не вдалося" not in old_sched)
             state["today_date"] = today_str
             state["today_schedule"] = formatted_today
-            state["reminded_slots"] = []
-            send_telegram(
-                f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {group}:</b>\n\n"
-                f"{formatted_today}"
-            )
-        elif state["today_schedule"] != formatted_today:
-            old_sched = state["today_schedule"]
-            state["today_schedule"] = formatted_today
-            send_telegram(
-                f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {group}!</b>\n\n"
-                f"<b>Новий графік:</b>\n{formatted_today}\n\n"
-                f"<i>Попередній варіант:</i>\n{old_sched}"
-            )
+            if not is_update:
+                state["reminded_slots"] = []
+                send_telegram(
+                    f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {group}:</b>\n\n"
+                    f"{formatted_today}"
+                )
+            else:
+                send_telegram(
+                    f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {group}!</b>\n\n"
+                    f"<b>Новий графік:</b>\n{formatted_today}\n\n"
+                    f"<i>Попередній варіант:</i>\n{old_sched}"
+                )
 
         check_upcoming_outage(today_intervals, group, state, now)
 
