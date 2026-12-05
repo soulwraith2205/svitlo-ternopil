@@ -2,8 +2,8 @@ name: TOE Light Monitor
 
 on:
   schedule:
-    # Запуск кожні 15 хвилин
-    - cron: '*/15 * * * *'
+    # Запуск кожні 10 хвилин
+    - cron: '*/10 * * * *'
   workflow_dispatch: # Дозволяє запустити вручну кнопкою для тесту
 
 permissions:
@@ -22,18 +22,13 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: |
-          pip install requests pytz playwright
-          playwright install chromium
+        run: pip install requests pytz
 
       - name: Run monitor script
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           MY_GROUP: ${{ secrets.MY_GROUP }}
-          MY_CITY: ${{ secrets.MY_CITY }}
-          MY_STREET: ${{ secrets.MY_STREET }}
-          MY_HOUSE: ${{ secrets.MY_HOUSE }}
         run: python toe_monitor.py
 
       - name: Save state
