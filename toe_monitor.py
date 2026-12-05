@@ -63,22 +63,28 @@ def save_state(state: dict):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-async def fill_autocomplete(page, input_locator, value: str, field_name: str):
-    """Вводить текст у React/MUI autocomplete поле сайту TOE та обирає перший варіант."""
-    await input_locator.click()
-    await input_locator.fill("")
-    await input_locator.type(value, delay=80)
+async def fill_react_select(page, input_id: str, value: str, field_name: str):
+    """Надійно заповнює React-Select поле і чекає його активації."""
+    inp = page.locator(f"#{input_id}")
+    await page.wait_for_function(
+        f"document.getElementById('{input_id}') && !document.getElementById('{input_id}').disabled",
+        timeout=15000
+    )
+    control = inp.locator("xpath=ancestor::div[contains(@class, 'control')][1]")
+    if await control.count() > 0:
+        await control.click()
+    else:
+        await inp.focus()
+
+    await inp.fill(value)
     await page.wait_for_timeout(1500)
 
-    # Пробуємо клікнути на перший елемент випадаючого списку, якщо він з'явився
-    option = page.locator("[role='option'], [role='listbox'] li, .select__option").first
-    if await option.count() > 0 and await option.is_visible():
-        await option.click()
-    else:
-        await page.keyboard.press("ArrowDown")
-        await page.keyboard.press("Enter")
+    option = page.locator("div[id*='-option-']").first
+    await option.wait_for(state="visible", timeout=10000)
+    option_text = await option.inner_text()
+    await option.click()
     await page.wait_for_timeout(1000)
-    print(f"Заповнено {field_name}: {value}")
+    print(f"Заповнено {field_name}: вибрано '{option_text.strip()}'")
 
 
 async def scrape_schedules():
@@ -98,34 +104,24 @@ async def scrape_schedules():
         await page.goto(URL, wait_until="networkidle", timeout=60000)
         await page.wait_for_timeout(2000)
 
-        # Знаходимо всі активні/видимі текстові інпути форми пошуку
-        inputs = page.locator("input[type='text'], input:not([type])")
-        count = await inputs.count()
-        print(f"Знайдено полів вводу: {count}")
+        try:
+            await fill_react_select(page, "react-select-2-input", CITY, "Населений пункт")
+            await fill_react_select(page, "react-select-3-input", STREET, "Вулиця")
+            await fill_react_select(page, "react-select-4-input", HOUSE, "Будинок")
 
-        if count >= 3:
-            await fill_autocomplete(page, inputs.nth(0), CITY, "Населений пункт")
-            await fill_autocomplete(page, inputs.nth(1), STREET, "Вулиця")
-            await fill_autocomplete(page, inputs.nth(2), HOUSE, "Будинок")
-
-            # Натискаємо кнопку "Знайти"
             search_btn = page.locator("button:has-text('Знайти')").first
-            if await search_btn.count() > 0:
-                await search_btn.click()
-                print("Натиснуто кнопку 'Знайти', чекаю графік...")
-                await page.wait_for_timeout(3500)
-        else:
-            print("Не вдалося знайти 3 поля адреси на сторінці.")
+            await search_btn.click()
+            print("Натиснуто кнопку 'Знайти', чекаю графік...")
+            await page.wait_for_timeout(3500)
+        except Exception as e:
+            print(f"Помилка при заповненні адреси: {e}")
             await browser.close()
             return {}
 
-        # Виконуємо JS у браузері, щоб розпарсити картки з датами (05.12.2026 Черга 5.2)
-        # та 24 часові комірки (00:00-01:00 ... 23:00-23:59) по кольорах/градієнтах/іконках
         extracted = await page.evaluate("""() => {
             const results = {};
             const allElements = Array.from(document.querySelectorAll('div, section, article'));
 
-            // Шукаємо контейнери, які містять заголовок виду "DD.MM.YYYY Черга X.X"
             const cardContainers = allElements.filter(el => {
                 const txt = el.innerText || '';
                 return /\\d{2}\\.\\d{2}\\.\\d{4}\\s+Черга\\s+\\d+\\.\\d+/.test(txt) &&
@@ -134,7 +130,6 @@ async def scrape_schedules():
                        el.querySelectorAll('*').length < 250;
             });
 
-            // Беремо найменші (найбільш специфічні) контейнери для кожної дати
             const uniqueCards = {};
             for (const card of cardContainers) {
                 const match = card.innerText.match(/(\\d{2}\\.\\d{2}\\.\\d{4})\\s+Черга\\s+(\\d+\\.\\d+)/);
@@ -150,40 +145,30 @@ async def scrape_schedules():
                 const card = info.el;
                 const timeSlots = [];
 
-                // Шукаємо всі блоки, що містять інтервал часу, напр. "12:00\\n13:00"
                 const blocks = Array.from(card.querySelectorAll('div'));
                 for (const b of blocks) {
                     const t = (b.innerText || '').trim();
                     const m = t.match(/^(\\d{2}:\\d{2})\\s*(\\d{2}:\\d{2})$/);
                     if (m && b.children.length <= 3) {
-                        // Шукаємо візуальну плашку всередині цього блоку (останній або кольоровий дочірній елемент)
                         const children = Array.from(b.querySelectorAll('div, span'));
-                        let status = 'on'; // подача електроенергії (білий)
+                        let status = 'on';
 
                         for (const ch of children) {
                             const style = window.getComputedStyle(ch);
                             const bg = style.backgroundColor || '';
                             const bgImg = style.backgroundImage || '';
-                            const cls = (ch.className || '').toString().toLowerCase();
 
-                            // Якщо є лінійний градієнт (сіро-синій або біло-сірий) -> час на перемикання (30 хв)
                             if (bgImg.includes('gradient')) {
-                                // Визначаємо, яка половина темна (вимкнення)
-                                // На скріншоті: 12:00-13:00 (сірий зліва, темний справа -> вимкнення з 12:30)
-                                // 15:00-16:00 (темний зліва, сірий справа -> вимкнення до 15:30)
                                 status = 'switch:' + bgImg;
                                 break;
                             }
-                            // Темно-синій фон (rgb(27, 29, 77) або схожий темний колір) -> повне вимкнення
                             const rgb = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
                             if (rgb) {
                                 const r = parseInt(rgb[1]), g = parseInt(rgb[2]), bl = parseInt(rgb[3]);
-                                // Темний колір (сума каналів мала, не білий і не прозорий)
                                 if ((r + g + bl) > 0 && (r + g + bl) < 250) {
                                     status = 'off';
                                     break;
                                 }
-                                // Сірий колір перемикання
                                 if (r > 130 && r < 210 && Math.abs(r - g) < 15) {
                                     status = 'switch';
                                     break;
@@ -199,7 +184,6 @@ async def scrape_schedules():
                     }
                 }
 
-                // Прибираємо дублікати слотів по start часу
                 const seen = new Set();
                 const cleanSlots = [];
                 for (const s of timeSlots) {
@@ -226,12 +210,10 @@ def format_slots_to_intervals(slots: list) -> tuple[str, list]:
     Перетворює 24 годинні клітинки на зрозумілі інтервали відключень:
     - 'off' -> повна година без світла
     - 'switch' -> 30 хв на перемикання (можлива відсутність)
-    Повертає: (текст для Telegram, список інтервалів [(start, end), ...])
     """
     if not slots:
         return "Не вдалося розпізнати слоти (перевір скріншот/верстку).", []
 
-    # Будуємо 48 півгодинних інтервалів за добу
     half_hours = []
     for s in slots:
         h = int(s["start"].split(":")[0])
@@ -240,8 +222,6 @@ def format_slots_to_intervals(slots: list) -> tuple[str, list]:
             half_hours.append((h * 60, h * 60 + 30, "off"))
             half_hours.append((h * 60 + 30, (h + 1) * 60, "off"))
         elif st.startswith("switch"):
-            # Перевіряємо, чи це початок відключення (сірий -> темний) чи кінець (темний -> сірий)
-            # Якщо попередня година була 'on', то перші 30 хв — перемикання, другі 30 хв — вже без світла
             prev_off = len(half_hours) > 0 and half_hours[-1][2] in ("off", "switch")
             if not prev_off:
                 half_hours.append((h * 60, h * 60 + 30, "switch"))
@@ -258,7 +238,6 @@ def format_slots_to_intervals(slots: list) -> tuple[str, list]:
             return "23:59"
         return f"{m // 60:02d}:{m % 60:02d}"
 
-    # Групуємо сусідні інтервали без світла (off + switch)
     outage_blocks = []
     current_start = None
     current_end = None
