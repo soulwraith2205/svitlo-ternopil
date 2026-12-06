@@ -1,8 +1,8 @@
 {
   "today_date": "06.12.2026",
   "today_schedule": "🟢 <b>Відключень не заплановано!</b> Світло має бути весь день.",
-  "tomorrow_date": "",
-  "tomorrow_schedule": "",
+  "tomorrow_date": "07.12.2026",
+  "tomorrow_schedule": "🔴 <b>17:00 – 20:00</b> — вимкнення світла\n      <i>(з урахуванням перемикань: 16:30 – 20:30)</i>",
   "reminded_slots": [],
   "last_error": ""
 }
