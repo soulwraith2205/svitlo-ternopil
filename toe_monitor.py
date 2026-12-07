@@ -97,7 +97,7 @@ async def fetch_schedules_via_browser() -> dict:
     schedules_by_date = {}
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(channel="chrome", headless=True)
         context = await browser.new_context(locale="uk-UA")
         page = await context.new_page()
 
@@ -111,7 +111,6 @@ async def fetch_schedules_via_browser() -> dict:
                             continue
                         date_formatted = datetime.strptime(raw_date, "%Y-%m-%d").strftime("%d.%m.%Y")
                         data_json = member.get("dataJson", {})
-                        # Беремо дані саме для нашої групи (або першої знайденої групи в об'єкті)
                         group_key = MY_GROUP if MY_GROUP in data_json else (next(iter(data_json.keys()), None))
                         if group_key and "times" in data_json[group_key]:
                             schedules_by_date[date_formatted] = {
@@ -131,9 +130,17 @@ async def fetch_schedules_via_browser() -> dict:
         await fill_select_by_index(page, 1, STREET, "Вулиця")
         await fill_select_by_index(page, 2, HOUSE, "Будинок")
 
-        await page.locator("button:has-text('Знайти')").first.click()
-        print("Натиснуто 'Знайти', чекаю відповідь API...")
-        await page.wait_for_timeout(4500)
+        print("Натискаю 'Знайти' і чекаю відповідь API...")
+        try:
+            async with page.expect_response(
+                lambda r: "a_gpv_g" in r.url and r.status == 200,
+                timeout=20000
+            ) as resp_info:
+                await page.locator("button:has-text('Знайти')").first.click()
+            await resp_info.value
+            await page.wait_for_timeout(500)
+        except Exception as e:
+            print(f"Помилка очікування відповіді API: {e}")
 
         await browser.close()
 
