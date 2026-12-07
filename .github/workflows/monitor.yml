@@ -19,9 +19,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: |
-          pip install requests pytz playwright
-          playwright install chromium
+        run: pip install requests pytz playwright
 
       - name: Run monitor script
         env:
