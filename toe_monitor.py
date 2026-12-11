@@ -15,6 +15,7 @@ CITY = os.getenv("MY_CITY", "").strip()
 STREET = os.getenv("MY_STREET", "").strip()
 HOUSE = os.getenv("MY_HOUSE", "").strip()
 
+REMIND_BEFORE_MINUTES = 30  # За скільки хвилин до чорної зони нагадувати
 STATE_FILE = "state.json"
 TZ = pytz.timezone("Europe/Kyiv")
 URL = "https://poweron.toe.com.ua/"
@@ -36,8 +37,6 @@ def send_telegram(text: str):
         r = requests.post(api_url, json=payload, timeout=15)
         if not r.ok:
             print("Telegram API error:", r.text)
-        else:
-            print("Повідомлення успішно відправлено в Telegram!")
     except Exception as e:
         print(f"Помилка відправки в Telegram: {e}")
 
@@ -82,24 +81,26 @@ async def fill_select_by_index(page, index: int, value: str, field_name: str):
         await inp.focus()
 
     await inp.fill(value)
-    await page.wait_for_timeout(1500)
 
     option = page.locator("div[id*='-option-']").first
     await option.wait_for(state="visible", timeout=10000)
-    option_text = await option.inner_text()
     await option.click()
-    await page.wait_for_timeout(1000)
-    print(f"Заповнено {field_name}: вибрано '{option_text.strip()}'")
+    print(f"Вибрано {field_name}")
 
 
 async def fetch_schedules_via_browser() -> dict:
-    """Відкриває сайт у браузері, вводить адресу та перехоплює JSON від API a_gpv_g."""
     schedules_by_date = {}
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(channel="chrome", headless=True)
         context = await browser.new_context(locale="uk-UA")
         page = await context.new_page()
+
+        # Блокуємо картинки, шрифти та стилі для швидшого завантаження
+        await page.route(
+            "**/*.{png,jpg,jpeg,gif,svg,webp,woff,woff2,ttf,css}",
+            lambda route: route.abort()
+        )
 
         async def handle_response(resp):
             try:
@@ -122,15 +123,12 @@ async def fetch_schedules_via_browser() -> dict:
 
         page.on("response", handle_response)
 
-        print(f"Відкриваю {URL}...")
-        await page.goto(URL, wait_until="networkidle", timeout=60000)
-        await page.wait_for_timeout(2000)
+        await page.goto(URL, wait_until="domcontentloaded", timeout=45000)
 
         await fill_select_by_index(page, 0, CITY, "Населений пункт")
         await fill_select_by_index(page, 1, STREET, "Вулиця")
         await fill_select_by_index(page, 2, HOUSE, "Будинок")
 
-        print("Натискаю 'Знайти' і чекаю відповідь API...")
         try:
             async with page.expect_response(
                 lambda r: "a_gpv_g" in r.url and r.status == 200,
@@ -138,7 +136,7 @@ async def fetch_schedules_via_browser() -> dict:
             ) as resp_info:
                 await page.locator("button:has-text('Знайти')").first.click()
             await resp_info.value
-            await page.wait_for_timeout(500)
+            await page.wait_for_timeout(300)
         except Exception as e:
             print(f"Помилка очікування відповіді API: {e}")
 
@@ -149,15 +147,12 @@ async def fetch_schedules_via_browser() -> dict:
 
 def format_times_dict(times: dict) -> tuple[str, list]:
     """
-    Перетворює словник {"00:00": "0", ..., "12:00": "10", "12:30": "1"}
-    у зрозумілі інтервали:
-    - "1" -> гарантоване вимкнення
-    - "10" -> перемикання (30 хв)
-    - "0" -> світло є
+    Повертає відформатований текст графіка та список тільки ЧОРНИХ ('1') інтервалів:
+    [(strict_start, strict_end, full_start, full_end), ...]
     """
     sorted_keys = sorted(times.keys())
     if not sorted_keys:
-        return "Дані по годинах відсутні.", []
+        return "Дані відсутні.", []
 
     def add_30_min(t_str: str) -> str:
         h, m = map(int, t_str.split(":"))
@@ -167,10 +162,8 @@ def format_times_dict(times: dict) -> tuple[str, list]:
         return f"{total // 60:02d}:{total % 60:02d}"
 
     blocks = []
-    cur_start = None
-    cur_end = None
-    strict_start = None
-    strict_end = None
+    cur_start = cur_end = None
+    strict_start = strict_end = None
 
     for t_str in sorted_keys:
         code = str(times[t_str])
@@ -194,39 +187,62 @@ def format_times_dict(times: dict) -> tuple[str, list]:
         blocks.append((cur_start, cur_end, strict_start, strict_end))
 
     if not blocks:
-        return "🟢 <b>Відключень не заплановано!</b> Світло має бути весь день.", []
+        return "🟢 Відключень не заплановано.", []
 
     lines = []
-    alert_intervals = []
+    strict_intervals = []
+
     for c_start, c_end, s_start, s_end in blocks:
         full_range = f"{c_start} – {c_end}"
-        alert_intervals.append((c_start, c_end))
-        if s_start and (s_start != c_start or s_end != c_end):
-            lines.append(
-                f"🔴 <b>{s_start} – {s_end}</b> — вимкнення світла\n"
-                f"\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0<i>(з урахуванням перемикань: {full_range})</i>"
-            )
+        if s_start and s_end:
+            strict_intervals.append((s_start, s_end, c_start, c_end))
+            if s_start != c_start or s_end != c_end:
+                lines.append(f"🔴 <b>{s_start} – {s_end}</b> <i>(перемикання: {full_range})</i>")
+            else:
+                lines.append(f"🔴 <b>{s_start} – {s_end}</b>")
         else:
-            lines.append(f"🔴 <b>{full_range}</b> — вимкнення світла")
+            # Якщо є тільки сіра зона без чорної
+            lines.append(f"⚪ <b>{full_range}</b> <i>(можливе перемикання)</i>")
 
-    return "\n".join(lines), alert_intervals
+    return "\n".join(lines), strict_intervals
 
 
-def check_upcoming_outage(intervals: list, group: str, state: dict, now: datetime):
+def check_reminders(strict_intervals: list, group: str, state: dict, now: datetime):
     today_key = now.strftime("%Y-%m-%d")
-    for start_str, end_str in intervals:
-        hour, minute = map(int, start_str.split(":"))
-        outage_start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        diff_minutes = (outage_start - now).total_seconds() / 60
+    # Очищаємо старі записи нагадувань за попередні дні
+    state["reminded_slots"] = [s for s in state["reminded_slots"] if s.startswith(today_key)]
 
-        slot_id = f"{today_key}_{start_str}"
-        if 2 <= diff_minutes <= 20 and slot_id not in state["reminded_slots"]:
+    for s_start, s_end, c_start, c_end in strict_intervals:
+        # 1. Нагадування про ВИМКНЕННЯ (старт чорної зони)
+        sh, sm = map(int, s_start.split(":"))
+        outage_start = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        diff_off = (outage_start - now).total_seconds() / 60
+
+        off_id = f"{today_key}_off_{s_start}"
+        if 10 <= diff_off <= REMIND_BEFORE_MINUTES and off_id not in state["reminded_slots"]:
+            mins = max(1, round(diff_off))
+            extra = f"\n<i>Перемикання: {c_start} – {c_end}</i>" if (c_start != s_start or c_end != s_end) else ""
             send_telegram(
-                f"⏳ <b>Нагадування (Черга {group})!</b>\n"
-                f"Через ~{int(diff_minutes)} хв (о <b>{start_str}</b>) починається перемикання/вимкнення світла (до <b>{end_str}</b>).\n"
-                f"🔌 Встигни поставити на зарядку павербанки!"
+                f"🔴 <b>Вимкнення о {s_start}</b> (через ~{mins} хв) | Черга {group}"
+                f"{extra}"
             )
-            state["reminded_slots"].append(slot_id)
+            state["reminded_slots"].append(off_id)
+
+        # 2. Нагадування про УВІМКНЕННЯ (кінець чорної зони, якщо не кінець доби 23:59)
+        if s_end != "23:59":
+            eh, em = map(int, s_end.split(":"))
+            outage_end = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+            diff_on = (outage_end - now).total_seconds() / 60
+
+            on_id = f"{today_key}_on_{s_end}"
+            if 10 <= diff_on <= REMIND_BEFORE_MINUTES and on_id not in state["reminded_slots"]:
+                mins = max(1, round(diff_on))
+                extra = f"\n<i>Перемикання до {c_end}</i>" if c_end != s_end else ""
+                send_telegram(
+                    f"🟢 <b>Увімкнення о {s_end}</b> (через ~{mins} хв) | Черга {group}"
+                    f"{extra}"
+                )
+                state["reminded_slots"].append(on_id)
 
 
 async def main():
@@ -241,28 +257,42 @@ async def main():
     # 1. Графік на СЬОГОДНІ
     if today_str in schedules:
         group = schedules[today_str]["group"]
-        formatted_today, today_intervals = format_times_dict(schedules[today_str]["times"])
+        formatted_today, strict_intervals = format_times_dict(schedules[today_str]["times"])
 
-        if state["today_date"] != today_str or state["today_schedule"] != formatted_today:
-            old_sched = state["today_schedule"]
-            is_update = (state["today_date"] == today_str and old_sched and "Не вдалося" not in old_sched)
+        if state["today_date"] != today_str:
+            # Перехід на нову добу (00:01)
+            prev_tomorrow_date = state.get("tomorrow_date", "")
+            prev_tomorrow_sched = state.get("tomorrow_schedule", "")
+
             state["today_date"] = today_str
             state["today_schedule"] = formatted_today
+            state["reminded_slots"] = []
 
-            if not is_update:
-                state["reminded_slots"] = []
+            # Надсилаємо тільки якщо цей графік ще не приходив як "на завтра" або він встиг змінитись
+            if prev_tomorrow_date == today_str and prev_tomorrow_sched == formatted_today:
+                print("Графік на сьогодні збігається з учорашнім прогнозом на завтра — пропускаємо дубль.")
+            elif prev_tomorrow_date == today_str and prev_tomorrow_sched:
                 send_telegram(
-                    f"☀️ <b>Графік на сьогодні ({today_str}) | Черга {group}:</b>\n\n"
-                    f"{formatted_today}"
+                    f"⚠️ <b>Зміни на {today_str}</b> (Черга {group})\n\n"
+                    f"<b>Новий:</b>\n{formatted_today}\n\n"
+                    f"<b>Було:</b>\n{prev_tomorrow_sched}"
                 )
             else:
                 send_telegram(
-                    f"⚠️ <b>УВАГА! Зміни в графіку на сьогодні ({today_str}) для Черги {group}!</b>\n\n"
-                    f"<b>Новий графік:</b>\n{formatted_today}\n\n"
-                    f"<i>Попередній варіант:</i>\n{old_sched}"
+                    f"☀️ <b>Графік на {today_str}</b> (Черга {group})\n\n"
+                    f"{formatted_today}"
                 )
 
-        check_upcoming_outage(today_intervals, group, state, now)
+        elif state["today_schedule"] != formatted_today:
+            old_sched = state["today_schedule"]
+            state["today_schedule"] = formatted_today
+            send_telegram(
+                f"⚠️ <b>Зміни на {today_str}</b> (Черга {group})\n\n"
+                f"<b>Новий:</b>\n{formatted_today}\n\n"
+                f"<b>Було:</b>\n{old_sched}"
+            )
+
+        check_reminders(strict_intervals, group, state, now)
 
     # 2. Графік на ЗАВТРА
     if tomorrow_str in schedules:
@@ -273,16 +303,16 @@ async def main():
             state["tomorrow_date"] = tomorrow_str
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"📅 <b>З'явився графік на ЗАВТРА ({tomorrow_str}) | Черга {group}:</b>\n\n"
+                f"📅 <b>Графік на завтра, {tomorrow_str}</b> (Черга {group})\n\n"
                 f"{formatted_tomorrow}"
             )
         elif state["tomorrow_schedule"] != formatted_tomorrow:
             old_tom = state["tomorrow_schedule"]
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"🔄 <b>Оновлено графік на ЗАВТРА ({tomorrow_str}) для Черги {group}!</b>\n\n"
+                f"🔄 <b>Зміни на завтра, {tomorrow_str}</b> (Черга {group})\n\n"
                 f"<b>Новий:</b>\n{formatted_tomorrow}\n\n"
-                f"<i>Було:</i>\n{old_tom}"
+                f"<b>Було:</b>\n{old_tom}"
             )
 
     save_state(state)
