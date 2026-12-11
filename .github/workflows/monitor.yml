@@ -3,6 +3,10 @@ name: TOE Light Monitor
 on:
   workflow_dispatch:
 
+concurrency:
+  group: toe-light-monitor
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -36,5 +40,8 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add state.json || true
-          git commit -m "Update schedule state" || exit 0
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "Update schedule state"
+            git pull --rebase
+            git push
+          fi
