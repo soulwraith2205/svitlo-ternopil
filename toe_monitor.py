@@ -96,7 +96,6 @@ async def fetch_schedules_via_browser() -> dict:
         context = await browser.new_context(locale="uk-UA")
         page = await context.new_page()
 
-        # Блокуємо картинки, шрифти та стилі для швидшого завантаження
         await page.route(
             "**/*.{png,jpg,jpeg,gif,svg,webp,woff,woff2,ttf,css}",
             lambda route: route.abort()
@@ -197,19 +196,17 @@ def format_times_dict(times: dict) -> tuple[str, list]:
         if s_start and s_end:
             strict_intervals.append((s_start, s_end, c_start, c_end))
             if s_start != c_start or s_end != c_end:
-                lines.append(f"🔴 <b>{s_start} – {s_end}</b> <i>(перемикання: {full_range})</i>")
+                lines.append(f"🔴 <b>{s_start} – {s_end}</b> <i>(±30 хв — сіра зона: {full_range})</i>")
             else:
                 lines.append(f"🔴 <b>{s_start} – {s_end}</b>")
         else:
-            # Якщо є тільки сіра зона без чорної
-            lines.append(f"⚪ <b>{full_range}</b> <i>(можливе перемикання)</i>")
+            lines.append(f"⚪ <b>{full_range}</b> <i>(±30 хв — сіра зона)</i>")
 
     return "\n".join(lines), strict_intervals
 
 
-def check_reminders(strict_intervals: list, group: str, state: dict, now: datetime):
+def check_reminders(strict_intervals: list, state: dict, now: datetime):
     today_key = now.strftime("%Y-%m-%d")
-    # Очищаємо старі записи нагадувань за попередні дні
     state["reminded_slots"] = [s for s in state["reminded_slots"] if s.startswith(today_key)]
 
     for s_start, s_end, c_start, c_end in strict_intervals:
@@ -221,14 +218,14 @@ def check_reminders(strict_intervals: list, group: str, state: dict, now: dateti
         off_id = f"{today_key}_off_{s_start}"
         if 10 <= diff_off <= REMIND_BEFORE_MINUTES and off_id not in state["reminded_slots"]:
             mins = max(1, round(diff_off))
-            extra = f"\n<i>Перемикання: {c_start} – {c_end}</i>" if (c_start != s_start or c_end != s_end) else ""
+            extra = f"\n<i>(±30 хв — сіра зона: {c_start} – {c_end})</i>" if (c_start != s_start or c_end != s_end) else ""
             send_telegram(
-                f"🔴 <b>Вимкнення о {s_start}</b> (через ~{mins} хв) | Черга {group}"
+                f"🔴 <b>Вимкнення о {s_start}</b> (через ~{mins} хв)"
                 f"{extra}"
             )
             state["reminded_slots"].append(off_id)
 
-        # 2. Нагадування про УВІМКНЕННЯ (кінець чорної зони, якщо не кінець доби 23:59)
+        # 2. Нагадування про УВІМКНЕННЯ (кінець чорної зони, якщо не 23:59)
         if s_end != "23:59":
             eh, em = map(int, s_end.split(":"))
             outage_end = now.replace(hour=eh, minute=em, second=0, microsecond=0)
@@ -237,9 +234,9 @@ def check_reminders(strict_intervals: list, group: str, state: dict, now: dateti
             on_id = f"{today_key}_on_{s_end}"
             if 10 <= diff_on <= REMIND_BEFORE_MINUTES and on_id not in state["reminded_slots"]:
                 mins = max(1, round(diff_on))
-                extra = f"\n<i>Перемикання до {c_end}</i>" if c_end != s_end else ""
+                extra = f"\n<i>(±30 хв — сіра зона: {c_start} – {c_end})</i>" if (c_start != s_start or c_end != s_end) else ""
                 send_telegram(
-                    f"🟢 <b>Увімкнення о {s_end}</b> (через ~{mins} хв) | Черга {group}"
+                    f"🟢 <b>Увімкнення о {s_end}</b> (через ~{mins} хв)"
                     f"{extra}"
                 )
                 state["reminded_slots"].append(on_id)
@@ -256,11 +253,9 @@ async def main():
 
     # 1. Графік на СЬОГОДНІ
     if today_str in schedules:
-        group = schedules[today_str]["group"]
         formatted_today, strict_intervals = format_times_dict(schedules[today_str]["times"])
 
         if state["today_date"] != today_str:
-            # Перехід на нову добу (00:01)
             prev_tomorrow_date = state.get("tomorrow_date", "")
             prev_tomorrow_sched = state.get("tomorrow_schedule", "")
 
@@ -268,18 +263,17 @@ async def main():
             state["today_schedule"] = formatted_today
             state["reminded_slots"] = []
 
-            # Надсилаємо тільки якщо цей графік ще не приходив як "на завтра" або він встиг змінитись
             if prev_tomorrow_date == today_str and prev_tomorrow_sched == formatted_today:
                 print("Графік на сьогодні збігається з учорашнім прогнозом на завтра — пропускаємо дубль.")
             elif prev_tomorrow_date == today_str and prev_tomorrow_sched:
                 send_telegram(
-                    f"⚠️ <b>Зміни на {today_str}</b> (Черга {group})\n\n"
+                    f"⚠️ <b>Зміни на {today_str}</b>\n\n"
                     f"<b>Новий:</b>\n{formatted_today}\n\n"
                     f"<b>Було:</b>\n{prev_tomorrow_sched}"
                 )
             else:
                 send_telegram(
-                    f"☀️ <b>Графік на {today_str}</b> (Черга {group})\n\n"
+                    f"☀️ <b>Графік на {today_str}</b>\n\n"
                     f"{formatted_today}"
                 )
 
@@ -287,30 +281,29 @@ async def main():
             old_sched = state["today_schedule"]
             state["today_schedule"] = formatted_today
             send_telegram(
-                f"⚠️ <b>Зміни на {today_str}</b> (Черга {group})\n\n"
+                f"⚠️ <b>Зміни на {today_str}</b>\n\n"
                 f"<b>Новий:</b>\n{formatted_today}\n\n"
                 f"<b>Було:</b>\n{old_sched}"
             )
 
-        check_reminders(strict_intervals, group, state, now)
+        check_reminders(strict_intervals, state, now)
 
     # 2. Графік на ЗАВТРА
     if tomorrow_str in schedules:
-        group = schedules[tomorrow_str]["group"]
         formatted_tomorrow, _ = format_times_dict(schedules[tomorrow_str]["times"])
 
         if state["tomorrow_date"] != tomorrow_str or not state["tomorrow_schedule"]:
             state["tomorrow_date"] = tomorrow_str
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"📅 <b>Графік на завтра, {tomorrow_str}</b> (Черга {group})\n\n"
+                f"📅 <b>Графік на завтра, {tomorrow_str}</b>\n\n"
                 f"{formatted_tomorrow}"
             )
         elif state["tomorrow_schedule"] != formatted_tomorrow:
             old_tom = state["tomorrow_schedule"]
             state["tomorrow_schedule"] = formatted_tomorrow
             send_telegram(
-                f"🔄 <b>Зміни на завтра, {tomorrow_str}</b> (Черга {group})\n\n"
+                f"🔄 <b>Зміни на завтра, {tomorrow_str}</b>\n\n"
                 f"<b>Новий:</b>\n{formatted_tomorrow}\n\n"
                 f"<b>Було:</b>\n{old_tom}"
             )
